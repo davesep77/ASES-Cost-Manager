@@ -247,13 +247,21 @@ const num = v => { const n = parseFloat(String(v).replace(/,/g,'')); return isFi
 
 /* ---------------- state ---------------- */
 let S;
-function blank(){ return {params:{}, res:{}, an:{}, newRes:[], newAn:[], delAn:[], projects:[], log:[], kb:{contacts:[], lessons:[]}, priceHist:[], indices:{months:[], rows:{}}}; }
-function loadState(){
+function blank(){ return {params:{}, res:{}, an:{}, newRes:[], newAn:[], delAn:[], projects:[], log:[], kb:{contacts:[], lessons:[]}, priceHist:[], indices:{months:[], rows:{}}, imports:[]}; }
+const IDB = {
+  open(){ return this.p || (this.p = new Promise((res, rej) => { if(!window.indexedDB) return rej(new Error('no IndexedDB')); const r = indexedDB.open('ases-cost-manager', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); })); },
+  async set(k, v){ const db = await this.open(); return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error); }); },
+  async get(k){ const db = await this.open(); return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); }
+};
+let STORE_MODE = 'local', STORE_BYTES = 0;
+function loadState(raw){
   let s = null;
-  try { s = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch(e) { s = null; }
+  if(raw == null){ let big = false; try { big = !!localStorage.getItem(KEY + '-idb'); } catch(e){}
+    if(big){ STORE_MODE = 'idb'; IDB.get(KEY).then(js => { if(js){ loadState(js); build(); render(); } }).catch(() => toast('Your saved work could not be read from browser storage. Restore a backup from Settings.')); } }
+  try { s = JSON.parse(raw != null ? raw : (localStorage.getItem(KEY) || 'null')); } catch(e) { s = null; }
   S = Object.assign(blank(), s || {});
   S.kb = Object.assign({contacts:[], lessons:[]}, S.kb || {});
-  S.priceHist = S.priceHist || []; S.indices = Object.assign({months:[], rows:{}}, S.indices || {});
+  S.priceHist = S.priceHist || []; S.indices = Object.assign({months:[], rows:{}}, S.indices || {}); S.imports = S.imports || [];
   if(!S.seededPH && SEED.seedPriceHist){ S.seededPH = true; if(!S.priceHist.length) S.priceHist = clone(SEED.seedPriceHist); if(!S.indices.months.length && SEED.seedIndices) S.indices = clone(SEED.seedIndices); }
   S.seeded = S.seeded || [];
   for(const sp of (SEED.seedProjects || [])){
@@ -268,8 +276,12 @@ function loadState(){
 }
 let saveWarned = false;
 function save(){
-  try { localStorage.setItem(KEY, JSON.stringify(S)); }
-  catch(e){ if(!saveWarned){ toast('Browser storage is unavailable — use Settings → Download backup to keep your work.'); saveWarned = true; } }
+  const js = JSON.stringify(S); STORE_BYTES = js.length;
+  try { localStorage.setItem(KEY, js); if(STORE_MODE !== 'local'){ localStorage.removeItem(KEY + '-idb'); STORE_MODE = 'local'; } return; }
+  catch(e){ /* full (about 5 MB) or blocked: keep everything in IndexedDB, which holds far more */ }
+  try { localStorage.removeItem(KEY); localStorage.setItem(KEY + '-idb', '1'); } catch(e){}
+  STORE_MODE = 'idb';
+  IDB.set(KEY, js).catch(() => { if(!saveWarned){ toast('Browser storage is unavailable — use Settings → Download backup to keep your work.'); saveWarned = true; } });
 }
 function logChange(msg){ S.log.unshift({t:new Date().toISOString(), m:msg}); S.log = S.log.slice(0,200); }
 
@@ -998,7 +1010,8 @@ function projList(list){
 VIEWS.projects = function(){
   return `<div class="top"><div><h1>Projects &amp; BOQ</h1><div class="sub">Priced bills of quantities linked to the live rate book.</div></div>
    <div class="row"><button class="btn" data-act="importBoq">⬆ Import BOQ from Excel</button><button class="btn pri" data-act="newProject">+ New project estimate</button></div></div>
-   ${projList(S.projects)}`;
+   ${projList(S.projects)}
+   ${importsCard()}`;
 };
 function getProj(){ return S.projects.find(p=>p.id===route[1]); }
 function touchProj(p){ p.updated = new Date().toISOString(); save(); }
@@ -1008,7 +1021,7 @@ VIEWS.project = function(){
   const t = projTotals(p);
   const head = `
   <div class="top"><div><div class="sub"><a href="#/projects">Projects</a> ›</div><h1>${esc(p.name)}</h1><div class="sub">${esc([p.client,p.location,p.date].filter(Boolean).join(' · '))}</div></div>
-   <div class="row"><button class="btn pri" data-act="boqDialog">⬇ Download / print BOQ</button><button class="btn" data-act="exportBoq">Export BOQ CSV</button><button class="btn" data-act="dupProject">Duplicate</button><button class="btn dng" data-act="delProject">Delete</button></div></div>
+   <div class="row"><button class="btn pri" data-act="boqDialog">⬇ Download / print BOQ</button><button class="btn" data-act="impAgain" data-id="${p.id}">⬆ Update from Excel</button><button class="btn" data-act="exportBoq">Export BOQ CSV</button><button class="btn" data-act="dupProject">Duplicate</button><button class="btn dng" data-act="delProject">Delete</button></div></div>
   <div class="grid g4" style="margin-bottom:14px">
     <div class="card kpi"><div class="l">Sub-total</div><div class="v">${fmt0(t.sub)}</div></div>
     <div class="card kpi"><div class="l">Contingency ${+p.contingency||0}%</div><div class="v">${fmt0(t.cont)}</div></div>
@@ -1122,7 +1135,7 @@ VIEWS.settings = function(){
      <p class="sub">Your edits (prices, analyses, projects) are saved in this browser automatically. Download a backup to move them to another computer or share with a colleague.</p>
      <div class="row"><button class="btn pri" data-act="backup">Download backup (.json)</button><label class="btn">Restore backup…<input type="file" id="restore" accept=".json,application/json" hidden></label></div>
      <hr style="border:none;border-top:1px solid var(--line);margin:16px 0">
-     <dl class="dl"><dt>Price edits</dt><dd>${Object.keys(S.res).length}</dd><dt>New resources</dt><dd>${S.newRes.length}</dd><dt>Edited analyses</dt><dd>${Object.keys(S.an).length}</dd><dt>New analyses</dt><dd>${S.newAn.length}</dd><dt>Projects</dt><dd>${S.projects.length}</dd></dl>
+     <dl class="dl"><dt>Saved in</dt><dd>${IN_ARTIFACT ? 'Shared team storage' : STORE_MODE === 'idb' ? 'Browser database (large storage)' : 'Browser storage'}${STORE_BYTES ? ' · ' + (STORE_BYTES / 1048576).toFixed(2) + ' MB' : ''}</dd><dt>Price edits</dt><dd>${Object.keys(S.res).length}</dd><dt>New resources</dt><dd>${S.newRes.length}</dd><dt>Edited analyses</dt><dd>${Object.keys(S.an).length}</dd><dt>New analyses</dt><dd>${S.newAn.length}</dd><dt>Projects</dt><dd>${S.projects.length}</dd></dl>
      <div class="row" style="margin-top:14px"><button class="btn dng" data-act="resetPrices">Reset prices &amp; parameters to Aug 2026 baseline</button><button class="btn dng" data-act="resetAll">Erase everything</button></div>
    </div>
   </div>
@@ -3141,10 +3154,15 @@ function importDialog(){
   d.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-labelledby="impT" style="max-width:860px;max-height:92vh;overflow:auto">
     <div><h2 id="impT" style="margin:0">Import a BOQ from Excel</h2><div class="sub">Excel (.xlsx, .xls, .xlsm), OpenDocument (.ods) or CSV. The file stays on this computer.</div></div>
     <label class="btn pri" style="align-self:flex-start">Choose file…<input type="file" id="impF" accept=".xlsx,.xls,.xlsm,.xlsb,.ods,.csv,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden></label>
+    <label class="field" style="max-width:420px">Import into<select id="impTo"><option value="">A new project</option>${S.projects.map(x => `<option value="${esc(x.id)}">${esc(x.name)} — update existing</option>`).join('')}</select></label>
     <div id="impB" class="sub" aria-live="polite">Pick a bill of quantities. The header row (No., Description, Unit, Qty, Rate, Amount) is found automatically and you can correct it.</div>
     <div class="row" style="justify-content:flex-end"><button class="btn" data-x="close">Cancel</button><button class="btn pri" data-x="go" disabled>Import as new project</button></div></div>`;
   document.body.appendChild(d);
   const B = $('#impB', d), goBtn = d.querySelector('[data-x="go"]'); let X = null, wb = null, file = null, st = null;
+  const target = () => S.projects.find(x => x.id === $('#impTo', d).value) || null;
+  const setGo = () => { goBtn.textContent = target() ? 'Update project' : 'Import as new project'; };
+  if(PRESET_IMPORT_TARGET){ $('#impTo', d).value = PRESET_IMPORT_TARGET; PRESET_IMPORT_TARGET = null; } setGo();
+  $('#impTo', d).addEventListener('change', () => { setGo(); if(st) preview(); });
   const close = () => d.remove();
   function sheetRows(name){ return impGrid(X, wb.Sheets[name]); }
   function preview(){
@@ -3175,12 +3193,16 @@ function importDialog(){
         <div class="card" style="padding:10px"><div class="sub">Items</div><b>${fmt0(items.length)}</b></div>
         <div class="card" style="padding:10px"><div class="sub">Linked to rate book</div><b>${fmt0(matched)}</b>${unpriced ? `<div class="sub" style="color:var(--bad)">${unpriced} without a rate</div>` : ''}</div>
         <div class="card" style="padding:10px"><div class="sub">Total excl. VAT</div><b>${fmt(tot, 2)}</b>${fileAmt ? `<div class="sub">${Math.abs(tot - fileAmt) <= Math.max(1, fileAmt * 0.001) ? '<span class="flag ok">matches the file</span>' : `file amount column: ${fmt(fileAmt, 2)}`}</div>` : ''}</div></div>
-      ${big ? '<div class="flag warn" style="margin-top:8px">This BOQ is large for one shared record. If saving fails, import it in parts (one sheet at a time).</div>' : ''}
+      ${(() => { const tp = target(); if(!tp) return ''; const pl = st.plan = impPlan(tp, secs, st.upd);
+        return `<div class="card" style="margin-top:10px;padding:12px"><b>Update “${esc(tp.name)}”</b>
+          <div class="row" style="gap:14px;margin:6px 0"><label><input type="checkbox" data-imp="upd:qty" ${st.upd.qty ? 'checked' : ''}> Update quantities</label><label><input type="checkbox" data-imp="upd:rate" ${st.upd.rate ? 'checked' : ''}> Update rates</label><label><input type="checkbox" data-imp="upd:add" ${st.upd.add ? 'checked' : ''}> Add items not in the project</label></div>
+          <div class="sub">${fmt0(pl.matched)} items matched (${fmt0(pl.byNo)} by item No., ${fmt0(pl.matched - pl.byNo)} by description) · <b>${fmt0(pl.qtyCh)}</b> quantity changes · <b>${fmt0(pl.rateCh)}</b> rate changes · <b>${fmt0(st.upd.add ? pl.added.length : 0)}</b> new items · ${fmt0(pl.untouched)} project items not in the file stay as they are</div>
+          <div class="sub">Project total excl. VAT: ${fmt(pl.before, 2)} → <b>${fmt(pl.after, 2)}</b></div></div>`; })()}
       ${items.length ? `<div class="tbl-wrap" style="margin-top:10px;max-height:240px;overflow:auto"><table class="mini"><thead><tr><th>No.</th><th>Description</th><th>Unit</th><th class="n">Qty</th><th class="n">Rate</th><th class="n">Amount</th></tr></thead><tbody>
         ${secs.slice(0, 4).map(sc => `<tr class="sh"><td colspan="6"><b>${esc(sc.name)}</b></td></tr>` + sc.items.slice(0, 6).map(it => `<tr><td>${esc(it.no)}</td><td>${esc(it.desc.slice(0, 90))}${it.a ? ' <span class="tag">rate book</span>' : ''}</td><td>${esc(it.unit)}</td><td class="n">${fmt(+it.qty || 0, 2)}</td><td class="n">${fmt(itemRate(it), 2)}</td><td class="n">${fmt((+it.qty || 0) * itemRate(it), 2)}</td></tr>`).join('')).join('')}
         </tbody></table></div><div class="sub">Preview shows the first items of the first sections.</div>`
         : '<div class="flag bad" style="margin-top:10px">No BOQ items found on this sheet. Choose another sheet, set the header row, or assign the Description and Quantity columns.</div>'}`;
-    goBtn.disabled = !items.length;
+    goBtn.disabled = !items.length; setGo();
   }
   d.addEventListener('change', async e => {
     const t = e.target;
@@ -3194,7 +3216,7 @@ function importDialog(){
         catch(err){ throw new Error(/password|encrypt/i.test(String(err && err.message)) ? 'This workbook could not be opened: it is password-protected or damaged. If it has a password, open it in Excel, remove the password (File → Info → Protect Workbook), save, and import again; otherwise open and re-save it in Excel.' : 'This file could not be read as a spreadsheet (' + (err && err.message || err) + ').'); }
         if(!wb.SheetNames.length) throw new Error('The workbook has no sheets.');
         // start on the sheet that looks most like a BOQ
-        let bestS = wb.SheetNames[0], bestN = -1; st = {rowsBy:{}, det:{}, rates:'file', all:false, pname:file.name.replace(/\.[^.]+$/, '')};
+        let bestS = wb.SheetNames[0], bestN = -1; st = {rowsBy:{}, det:{}, rates:'file', all:false, pname:file.name.replace(/\.[^.]+$/, ''), upd:{qty:true, rate:true, add:true}};
         for(const n of wb.SheetNames){ const rw = sheetRows(n); st.rowsBy[n] = rw; const dt = impDetect(rw); st.det[n] = dt; const k = impParse(rw, dt, n, {rates:'file'}).stats.items + (dt.guessed ? 0 : 5); if(k > bestN){ bestN = k; bestS = n; } }
         st.sheet = bestS;
         const sample = impParse(st.rowsBy[bestS], st.det[bestS], bestS, {rates:'file'}).secs; const withRate = [].concat(...sample.map(x => x.items)).filter(it => +it.rate).length;
@@ -3211,24 +3233,74 @@ function importDialog(){
     else if(k === 'rates') st.rates = t.value;
     else if(k === 'all') st.all = t.checked;
     else if(k === 'pname'){ st.pname = t.value; return; }
+    else if(k.startsWith('upd:')) st.upd[k.slice(4)] = t.checked;
     try { preview(); } catch(err){ B.innerHTML = `<span class="flag bad">${esc(err.message || String(err))}</span>`; }
   });
   d.addEventListener('click', e => {
     const b = e.target.closest('[data-x]'); if(!b){ if(e.target === d) close(); return; }
     if(b.dataset.x === 'close') return close();
+    if(b.dataset.x === 'go' && st && st.result && st.result.items.length && target()){
+      const tp = target(), pl = impPlan(tp, st.result.secs, st.upd), src = `${file.name}${st.all ? ' (all sheets)' : ` · ${st.sheet}`}`;
+      impApply(tp, pl, st.upd); touchProj(tp);
+      impRecord({file:file.name, sheet:st.all ? 'all sheets' : st.sheet, pid:tp.id, pname:tp.name, mode:'update', items:st.result.items.length, total:pl.after,
+        changes:`${pl.qtyCh} qty, ${pl.rateCh} rates, ${st.upd.add ? pl.added.length : 0} added`});
+      if(typeof logChange === 'function') logChange(`BOQ update from ${src}: ${pl.qtyCh} quantities, ${pl.rateCh} rates, ${st.upd.add ? pl.added.length : 0} new items`);
+      save(); close(); { const h = '#/project/' + tp.id + '/boq'; if(location.hash === h) render(); else go(h); } toast(`Updated ${tp.name}: ${pl.qtyCh} quantities, ${pl.rateCh} rates, ${st.upd.add ? pl.added.length : 0} new items`); return;
+    }
     if(b.dataset.x === 'go' && st && st.result && st.result.items.length){
       const pn = (d.querySelector('[data-imp="pname"]') || {}).value || st.pname;
       const pr = {id:uid('P'), name:pn, building:pn, client:'', location:'', date:new Date().toISOString().slice(0, 10), contingency:0, vat:true,
         boqType: st.rates === 'file' ? 'Priced BOQ (imported)' : "Engineer's Estimate (imported)", sections:st.result.secs, created:new Date().toISOString(),
         notes:`Imported from "${file.name}"${st.all ? ' (all sheets)' : ` (sheet "${st.sheet}")`} on ${new Date().toISOString().slice(0, 10)}. ${st.rates === 'file' ? 'Rates from the file.' : 'Priced from the rate book where a matching analysis was found.'}`};
-      S.projects.unshift(pr); touchProj(pr); close(); go('#/project/' + pr.id + '/boq');
+      S.projects.unshift(pr); impRecord({file:file.name, sheet:st.all ? 'all sheets' : st.sheet, pid:pr.id, pname:pr.name, mode:'new', items:st.result.items.length, total:projTotals(pr).sub, changes:''});
+      touchProj(pr); close(); go('#/project/' + pr.id + '/boq');
       toast(`Imported ${st.result.items.length} items in ${st.result.secs.length} sections`);
       if(typeof logChange === 'function') logChange(`BOQ imported from ${file.name}: ${st.result.items.length} items`);
     }
   });
 }
 
+let PRESET_IMPORT_TARGET = null;
+const impKeyNo = v => String(v || '').toLowerCase().replace(/\s+/g, '').replace(/[.\-_/]+$/, '');
+const impKeyDesc = v => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 120);
+function impPlan(tp, secs, upd){
+  const all = []; tp.sections.forEach((sc, si) => sc.items.forEach((it, ii) => all.push({it, sc})));
+  const byNo = {}, byDesc = {}; all.forEach(x => { const n = impKeyNo(x.it.no), dk = impKeyDesc(x.it.desc);
+    if(n) (byNo[n] = byNo[n] || []).push(x); if(dk) (byDesc[dk] = byDesc[dk] || []).push(x); });
+  const used = new Set(), pairs = [], added = []; let nNo = 0;
+  for(const sc of secs) for(const it of sc.items){
+    let hit = null; const n = impKeyNo(it.no), dk = impKeyDesc(it.desc);
+    if(n && byNo[n]){ hit = byNo[n].find(x => !used.has(x.it)); if(hit) nNo++; }
+    if(!hit && dk && byDesc[dk]) hit = byDesc[dk].find(x => !used.has(x.it));
+    if(hit){ used.add(hit.it); pairs.push({cur:hit.it, imp:it}); } else added.push({sec:sc.name, it});
+  }
+  let qtyCh = 0, rateCh = 0;
+  const newRate = p => (p.imp.rate != null && p.imp.rate !== '' && !p.imp.a) ? +p.imp.rate : null;
+  for(const p of pairs){ if(upd.qty && Math.abs((+p.cur.qty || 0) - (+p.imp.qty || 0)) > 1e-9) qtyCh++; const r = newRate(p); if(upd.rate && r != null && Math.abs(itemRate(p.cur) - r) > 1e-6) rateCh++; }
+  const before = projTotals(tp).sub;
+  let after = before;
+  for(const p of pairs){ const q0 = +p.cur.qty || 0, r0 = itemRate(p.cur), q1 = upd.qty ? (+p.imp.qty || 0) : q0, r = newRate(p), r1 = upd.rate && r != null ? r : r0; after += q1 * r1 - q0 * r0; }
+  if(upd.add) for(const a of added) after += (+a.it.qty || 0) * itemRate(a.it);
+  return {pairs, added, matched:pairs.length, byNo:nNo, qtyCh, rateCh, untouched:all.length - pairs.length, before, after, newRate};
+}
+function impApply(tp, pl, upd){
+  for(const p of pl.pairs){ if(upd.qty) p.cur.qty = +p.imp.qty || 0; const r = pl.newRate(p); if(upd.rate && r != null){ p.cur.rate = r; } }
+  if(upd.add) for(const a of pl.added){ let sc = tp.sections.find(x => x.name.trim().toLowerCase() === String(a.sec).trim().toLowerCase()); if(!sc){ sc = {name:a.sec || 'Imported items', items:[]}; tp.sections.push(sc); } sc.items.push(a.it); }
+}
+function impRecord(r){ S.imports = S.imports || []; S.imports.unshift(Object.assign({id:uid('m'), date:new Date().toISOString()}, r)); S.imports = S.imports.slice(0, 200); }
+function importsCard(){
+  const L = S.imports || [];
+  return `<div class="card" style="margin-top:14px"><div class="sec-title" style="margin-top:0"><h2 style="margin:0">Imported BOQs (${L.length})</h2><button class="btn sm" data-act="importBoq">⬆ Import BOQ from Excel</button></div>
+    ${L.length ? `<div class="tbl-wrap"><table><thead><tr><th>Date</th><th>File</th><th>Sheet</th><th>Project</th><th>Type</th><th class="n">Items</th><th class="n">Total excl. VAT</th><th></th></tr></thead><tbody>
+      ${L.map(r => { const pj = S.projects.find(x => x.id === r.pid); return `<tr><td>${esc(String(r.date).slice(0, 16).replace('T', ' '))}</td><td>${esc(r.file)}</td><td>${esc(r.sheet || '')}</td>
+        <td>${pj ? `<a href="#/project/${esc(pj.id)}/boq">${esc(pj.name)}</a>` : `<span class="sub">${esc(r.pname || '')} (deleted)</span>`}</td><td>${r.mode === 'update' ? `<span class="tag">update</span> <span class="sub">${esc(r.changes || '')}</span>` : '<span class="tag">new project</span>'}</td>
+        <td class="n">${fmt0(r.items)}</td><td class="n">${fmt(r.total || 0, 2)}</td><td class="n">${pj ? `<button class="btn sm" data-act="impAgain" data-id="${esc(pj.id)}" title="Import a newer version of the BOQ into this project">Update from Excel</button> ` : ''}<button class="x" data-act="impDel" data-id="${esc(r.id)}" title="Remove from this list (the project is kept)">×</button></td></tr>`; }).join('')}
+    </tbody></table></div>` : '<div class="sub">Every BOQ you import from Excel is listed here with its file, sheet, date and total, so you can find it again or update the project from a newer version of the file.</div>'}</div>`;
+}
+
 const ACTIONS = {
+  impAgain(b){ PRESET_IMPORT_TARGET = b.dataset.id; importDialog(); },
+  impDel(b){ S.imports = (S.imports || []).filter(r => r.id !== b.dataset.id); save(); render(); },
   importBoq(){ importDialog(); },
   selfCheck(){ SELF = runSelfCheck(); render(); toast(SELF.pass === SELF.rows.length ? 'All calculation checks passed' : (SELF.rows.length - SELF.pass) + ' check(s) failed — see the table'); },
   adminTab(b){ ADMIN_TAB = b.dataset.id; render(); },
