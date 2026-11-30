@@ -215,7 +215,6 @@ tbody tr.clk{cursor:pointer} tbody tr.clk:hover td{background:var(--panel2)}
 </div>
 <div class="toast" id="toast"></div>
 <script type="application/json" id="seed">/*__DATA__*/</script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
 <script>
 /*!
  * ASES Cost Manager
@@ -990,7 +989,7 @@ function projTotals(p){
   return {sub, cont, vat, grand: sub+cont+vat, br};
 }
 function projList(list){
-  if(!list.length) return `<div class="empty">No projects yet. Create one to build a priced Bill of Quantities from the rate book.<br><br><button class="btn pri" data-act="newProject">+ New project estimate</button></div>`;
+  if(!list.length) return `<div class="empty">No projects yet. Create one to build a priced Bill of Quantities from the rate book.<br><br><button class="btn pri" data-act="newProject">+ New project estimate</button> <button class="btn" data-act="importBoq">⬆ Import BOQ from Excel</button></div>`;
   return `<div class="tbl-wrap"><table><thead><tr><th>Project</th><th>Client</th><th>Location</th><th class="n">Items</th><th class="n">Grand total (Birr)</th><th>Updated</th></tr></thead><tbody>
    ${list.map(p=>{ const t = projTotals(p); const n = p.sections.reduce((s,x)=>s+x.items.length,0);
      return `<tr class="clk" data-go="#/project/${p.id}"><td><b>${esc(p.name)}</b></td><td>${esc(p.client||'')}</td><td>${esc(p.location||'')}</td><td class="n">${n}</td><td class="n"><b>${fmt(t.grand)}</b></td><td class="muted">${esc((p.updated||'').slice(0,10))}</td></tr>`; }).join('')}
@@ -998,7 +997,7 @@ function projList(list){
 }
 VIEWS.projects = function(){
   return `<div class="top"><div><h1>Projects &amp; BOQ</h1><div class="sub">Priced bills of quantities linked to the live rate book.</div></div>
-   <div class="row"><button class="btn pri" data-act="newProject">+ New project estimate</button></div></div>
+   <div class="row"><button class="btn" data-act="importBoq">⬆ Import BOQ from Excel</button><button class="btn pri" data-act="newProject">+ New project estimate</button></div></div>
    ${projList(S.projects)}`;
 };
 function getProj(){ return S.projects.find(p=>p.id===route[1]); }
@@ -3069,7 +3068,168 @@ function selfCheckCard(){
   window.addEventListener('unhandledrejection', e => { const r = e && e.reason; if(r && /AbortError|cancel/i.test(String(r.name || r))) return; report(r && r.message || String(r)); });
 })();
 
+/* ================= Import a BOQ from Excel / CSV ================= */
+const XLSX_URLS = ['https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js', 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js'];
+async function loadXlsx(){
+  if(window.XLSX && window.XLSX.read) return window.XLSX;
+  let last; for(const u of XLSX_URLS){ try { await loadLib(u); if(window.XLSX && window.XLSX.read) return window.XLSX; } catch(e){ last = e; } }
+  throw new Error('The Excel reader could not be downloaded. Check the internet connection and try again.');
+}
+const IMP_ROLES = [['no','Item No.'],['desc','Description'],['unit','Unit'],['qty','Quantity'],['rate','Rate'],['amt','Amount']];
+const IMP_RX = {no:/^(item\s*(no|#)?|no\.?|s\.?\s*no\.?|ser(ial)?\.?\s*no|ref(erence)?|code)$/i, desc:/desc|particular|work\s*item|item\s*of\s*work|specification|activity/i,
+  unit:/^(unit|units|u\.?o\.?m\.?|unit\s*of\s*measure(ment)?)$/i, qty:/qty|quant/i, rate:/rate|unit\s*(price|cost)|price/i, amt:/amount|total\s*(price|cost)?$|^total$|^cost$/i};
+const IMP_SKIP = /^(sub[\s-]*total|total|grand\s*total|carried|c\/f|b\/f|brought|collection|page\s*total|summary|to\s+collection|total\s+carried)/i;
+function impNum(v){
+  if(v == null || v === '') return null; if(typeof v === 'number') return isFinite(v) ? v : null;
+  let t = String(v).trim().replace(/[\s, ']/g, '').replace(/(birr|etb|br)$/i, ''); if(t === '-' || t === '—') return 0;
+  const neg = /^\(.*\)$/.test(t); t = t.replace(/[()]/g, ''); const n = parseFloat(t); return isFinite(n) && /^-?[\d.]+(e[-+]?\d+)?%?$/i.test(t) ? (neg ? -n : n) : null;
+}
+function impText(v){ return v == null ? '' : String(v).replace(/\s+/g, ' ').trim(); }
+function impGrid(X, ws){
+  if(!ws || !ws['!ref']) return [];
+  // blankrows:true keeps row numbers equal to Excel's, so "Header row" matches what the user sees in Excel
+  return X.utils.sheet_to_json(ws, {header:1, raw:true, defval:null, blankrows:true});
+}
+function impDetect(rows){
+  let best = null;
+  for(let r = 0; r < Math.min(rows.length, 40); r++){
+    const row = rows[r] || [], map = {}; let sc = 0;
+    row.forEach((v, c) => { const t0 = impText(v); if(!t0 || t0.length > 60) return; const t = /^(\S\s)+\S$/.test(t0) ? t0.replace(/\s+/g, '') : t0.replace(/\s*\(.*?\)\s*/g, ' ').trim();
+      for(const [k] of IMP_ROLES) if(map[k] == null && IMP_RX[k].test(t)){ if(k === 'rate' && /amount|total/i.test(t)) continue; if(k === 'amt' && /rate|unit/i.test(t)) continue; map[k] = c; sc++; break; } });
+    if(map.desc != null && (map.qty != null || map.unit != null) && (!best || sc > best.sc)) best = {r, map, sc};
+  }
+  if(best) return best;
+  // no header row: guess from content (longest text column = description, then unit and number columns to its right)
+  const sample = rows.slice(0, 60), ncol = Math.max(0, ...sample.map(r => (r || []).length)); const len = [], numc = [];
+  for(let c = 0; c < ncol; c++){ len[c] = 0; numc[c] = 0; sample.forEach(r => { const v = (r || [])[c]; if(impNum(v) != null) numc[c]++; else len[c] += impText(v).length; }); }
+  const desc = len.indexOf(Math.max(...len)); const nums = numc.map((n, c) => [n, c]).filter(([n, c]) => c > desc && n >= 3).map(([, c]) => c);
+  const map = {desc}; if(desc > 0) map.no = 0; const unit = len.findIndex((l, c) => c > desc && l > 0 && numc[c] < 3); if(unit > desc) map.unit = unit;
+  [map.qty, map.rate, map.amt] = nums; return {r:-1, map, sc:0, guessed:true};
+}
+function impParse(rows, det, sheetName, opt){
+  const m = det.map, cell = (row, k) => m[k] == null ? null : (row || [])[m[k]];
+  const secs = []; let sec = null, head = '', stats = {items:0, skipped:0, heads:0, fileAmt:0, noQty:0};
+  const newSec = name => { sec = {name:name || sheetName || 'Bill', items:[]}; secs.push(sec); head = ''; };
+  for(let r = det.r + 1; r < rows.length; r++){
+    const row = rows[r] || [], desc = impText(cell(row, 'desc')), no = impText(cell(row, 'no')), unit = impText(cell(row, 'unit'));
+    const qty = impNum(cell(row, 'qty')), rate = impNum(cell(row, 'rate')), amt = impNum(cell(row, 'amt'));
+    if(!desc && !no && qty == null && rate == null && amt == null) continue;
+    if(desc && IMP_SKIP.test(desc) && !unit){ stats.skipped++; continue; }
+    if(!desc && qty == null){ stats.skipped++; continue; }
+    const isItem = !!unit || (qty != null && qty !== 0) || (rate != null && rate !== 0 && qty != null);
+    if(!isItem){
+      if(!desc) continue;
+      const big = /^(bill|section|part|division|element)\b/i.test(desc) || /^[A-Z]\.?\s|^[IVX]+\.\s/.test(desc) || (desc === desc.toUpperCase() && /[A-Z]/.test(desc) && desc.length < 80 && !no.includes('.'));
+      if(big || !sec){ newSec((no ? no + ' ' : '') + desc); stats.heads++; } else head = desc.length > 160 ? desc.slice(0, 160) + '…' : desc;
+      continue;
+    }
+    if(!sec) newSec(sheetName);
+    const full = head && desc.length < 60 ? head + ' — ' + desc : (desc || head);
+    const it = {id:uid('i'), no: no || '', desc: full, unit: unit || '', qty: qty || 0, a:null, rate:null};
+    if(head && desc.length < 60) it.d = desc;
+    if(!qty) stats.noQty++;
+    if(amt != null){ stats.fileAmt += amt; stats.withAmt = (stats.withAmt || 0) + 1; }
+    if(opt.rates === 'file' && rate != null) it.rate = rate;
+    else { const b = bestBench(full, unit, null, true); if(b){ it.a = b.a.id; } else if(rate != null) it.rate = rate; else it.rate = 0; }
+    if(opt.rates === 'file' && rate == null && amt != null && qty) it.rate = amt / qty;
+    sec.items.push(it); stats.items++;
+  }
+  return {secs:secs.filter(x => x.items.length), stats};
+}
+function importDialog(){
+  const d = document.createElement('div'); d.className = 'dlg';
+  d.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-labelledby="impT" style="max-width:860px;max-height:92vh;overflow:auto">
+    <div><h2 id="impT" style="margin:0">Import a BOQ from Excel</h2><div class="sub">Excel (.xlsx, .xls, .xlsm), OpenDocument (.ods) or CSV. The file stays on this computer.</div></div>
+    <label class="btn pri" style="align-self:flex-start">Choose file…<input type="file" id="impF" accept=".xlsx,.xls,.xlsm,.xlsb,.ods,.csv,text/csv,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden></label>
+    <div id="impB" class="sub" aria-live="polite">Pick a bill of quantities. The header row (No., Description, Unit, Qty, Rate, Amount) is found automatically and you can correct it.</div>
+    <div class="row" style="justify-content:flex-end"><button class="btn" data-x="close">Cancel</button><button class="btn pri" data-x="go" disabled>Import as new project</button></div></div>`;
+  document.body.appendChild(d);
+  const B = $('#impB', d), goBtn = d.querySelector('[data-x="go"]'); let X = null, wb = null, file = null, st = null;
+  const close = () => d.remove();
+  function sheetRows(name){ return impGrid(X, wb.Sheets[name]); }
+  function preview(){
+    const name = st.sheet, rows = st.rowsBy[name] || (st.rowsBy[name] = sheetRows(name));
+    const det = st.det[name] || (st.det[name] = impDetect(rows));
+    const opt = {rates:st.rates};
+    const parts = st.all ? wb.SheetNames.map(n => { const rw = st.rowsBy[n] || (st.rowsBy[n] = sheetRows(n)); const dt = st.det[n] || (st.det[n] = impDetect(rw)); return {n, ...impParse(rw, dt, n, opt)}; }).filter(x => x.stats.items)
+                         : [{n:name, ...impParse(rows, det, name, opt)}];
+    const secs = [].concat(...parts.map(x => x.secs)), items = [].concat(...secs.map(x => x.items));
+    const tot = items.reduce((a, it) => a + (+it.qty || 0) * itemRate(it), 0), allAmt = parts.every(x => (x.stats.withAmt || 0) >= x.stats.items), fileAmt = allAmt ? parts.reduce((a, x) => a + x.stats.fileAmt, 0) : 0;
+    const matched = items.filter(it => it.a).length, unpriced = items.filter(it => !it.a && !+it.rate).length;
+    st.result = {secs, items};
+    const cols = Math.max(1, ...rows.slice(0, 80).map(r => (r || []).length)); const L = c => { let s = ''; c++; while(c){ const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = (c - m - 1) / 26; } return s; };
+    const hdr = det.r >= 0 ? rows[det.r] || [] : [];
+    const big = IN_ARTIFACT && JSON.stringify(secs).length > 220000;
+    B.innerHTML = `<div class="pgrid">
+      <label class="field">Sheet<select data-imp="sheet" ${st.all ? 'disabled' : ''}>${wb.SheetNames.map(n => `<option ${n === name ? 'selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
+      <label class="field">Header row<input class="num" data-imp="hrow" value="${det.r + 1}" style="width:100%"></label>
+      <label class="field">Project name<input data-imp="pname" value="${esc(st.pname)}" style="width:100%"></label></div>
+      ${wb.SheetNames.length > 1 ? `<label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" data-imp="all" ${st.all ? 'checked' : ''}> Import every sheet that has BOQ items (one or more sections per sheet)</label>` : ''}
+      ${st.all ? '' : `<div class="sub" style="margin:10px 0 4px">Columns ${det.guessed ? '<span class="flag warn">no header row found — columns guessed, please check</span>' : ''}</div>
+      <div class="pgrid" style="grid-template-columns:repeat(6,1fr)">${IMP_ROLES.map(([k, lab]) => `<label class="field">${lab}<select data-imp="col:${k}"><option value="">—</option>${Array.from({length:cols}, (_, c) => `<option value="${c}" ${det.map[k] === c ? 'selected' : ''}>${L(c)}${hdr[c] != null && impText(hdr[c]) ? ' · ' + esc(impText(hdr[c]).slice(0, 18)) : ''}</option>`).join('')}</select></label>`).join('')}</div>`}
+      <div class="opts" style="margin-top:10px">
+        <label class="opt"><input type="radio" name="impR" value="file" ${st.rates === 'file' ? 'checked' : ''}><span><b>Use the rates in the file</b><br><span class="sub">Priced BOQ / contract rates stay fixed</span></span></label>
+        <label class="opt"><input type="radio" name="impR" value="book" ${st.rates === 'book' ? 'checked' : ''}><span><b>Price from the rate book</b><br><span class="sub">Non-priced BOQ: each item is matched to a rate-book analysis; file rates fill the gaps</span></span></label></div>
+      <div class="kpis" style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:12px">
+        <div class="card" style="padding:10px"><div class="sub">Sections</div><b>${fmt0(secs.length)}</b></div>
+        <div class="card" style="padding:10px"><div class="sub">Items</div><b>${fmt0(items.length)}</b></div>
+        <div class="card" style="padding:10px"><div class="sub">Linked to rate book</div><b>${fmt0(matched)}</b>${unpriced ? `<div class="sub" style="color:var(--bad)">${unpriced} without a rate</div>` : ''}</div>
+        <div class="card" style="padding:10px"><div class="sub">Total excl. VAT</div><b>${fmt(tot, 2)}</b>${fileAmt ? `<div class="sub">${Math.abs(tot - fileAmt) <= Math.max(1, fileAmt * 0.001) ? '<span class="flag ok">matches the file</span>' : `file amount column: ${fmt(fileAmt, 2)}`}</div>` : ''}</div></div>
+      ${big ? '<div class="flag warn" style="margin-top:8px">This BOQ is large for one shared record. If saving fails, import it in parts (one sheet at a time).</div>' : ''}
+      ${items.length ? `<div class="tbl-wrap" style="margin-top:10px;max-height:240px;overflow:auto"><table class="mini"><thead><tr><th>No.</th><th>Description</th><th>Unit</th><th class="n">Qty</th><th class="n">Rate</th><th class="n">Amount</th></tr></thead><tbody>
+        ${secs.slice(0, 4).map(sc => `<tr class="sh"><td colspan="6"><b>${esc(sc.name)}</b></td></tr>` + sc.items.slice(0, 6).map(it => `<tr><td>${esc(it.no)}</td><td>${esc(it.desc.slice(0, 90))}${it.a ? ' <span class="tag">rate book</span>' : ''}</td><td>${esc(it.unit)}</td><td class="n">${fmt(+it.qty || 0, 2)}</td><td class="n">${fmt(itemRate(it), 2)}</td><td class="n">${fmt((+it.qty || 0) * itemRate(it), 2)}</td></tr>`).join('')).join('')}
+        </tbody></table></div><div class="sub">Preview shows the first items of the first sections.</div>`
+        : '<div class="flag bad" style="margin-top:10px">No BOQ items found on this sheet. Choose another sheet, set the header row, or assign the Description and Quantity columns.</div>'}`;
+    goBtn.disabled = !items.length;
+  }
+  d.addEventListener('change', async e => {
+    const t = e.target;
+    if(t.id === 'impF'){
+      file = t.files[0]; if(!file) return;
+      if(file.size > 25 * 1024 * 1024){ B.innerHTML = '<span class="flag bad">This file is larger than 25 MB. Save a copy with only the BOQ sheets and try again.</span>'; return; }
+      B.textContent = 'Reading ' + file.name + '…'; goBtn.disabled = true;
+      try {
+        X = await loadXlsx(); const buf = await file.arrayBuffer();
+        try { wb = X.read(buf, {type:'array', cellDates:true, cellNF:false, cellHTML:false}); }
+        catch(err){ throw new Error(/password|encrypt/i.test(String(err && err.message)) ? 'This workbook could not be opened: it is password-protected or damaged. If it has a password, open it in Excel, remove the password (File → Info → Protect Workbook), save, and import again; otherwise open and re-save it in Excel.' : 'This file could not be read as a spreadsheet (' + (err && err.message || err) + ').'); }
+        if(!wb.SheetNames.length) throw new Error('The workbook has no sheets.');
+        // start on the sheet that looks most like a BOQ
+        let bestS = wb.SheetNames[0], bestN = -1; st = {rowsBy:{}, det:{}, rates:'file', all:false, pname:file.name.replace(/\.[^.]+$/, '')};
+        for(const n of wb.SheetNames){ const rw = sheetRows(n); st.rowsBy[n] = rw; const dt = impDetect(rw); st.det[n] = dt; const k = impParse(rw, dt, n, {rates:'file'}).stats.items + (dt.guessed ? 0 : 5); if(k > bestN){ bestN = k; bestS = n; } }
+        st.sheet = bestS;
+        const sample = impParse(st.rowsBy[bestS], st.det[bestS], bestS, {rates:'file'}).secs; const withRate = [].concat(...sample.map(x => x.items)).filter(it => +it.rate).length;
+        st.rates = withRate ? 'file' : 'book';
+        preview();
+      } catch(err){ B.innerHTML = `<span class="flag bad">${esc(err.message || String(err))}</span>`; }
+      return;
+    }
+    if(!st) return;
+    const k = t.dataset.imp || (t.name === 'impR' ? 'rates' : '');
+    if(k === 'sheet') st.sheet = t.value;
+    else if(k === 'hrow'){ const det = st.det[st.sheet]; const r = Math.max(1, Math.round(num(t.value))) - 1; const hdr = (st.rowsBy[st.sheet][r] || []); const nd = impDetect([hdr]); det.r = r; if(nd.r === 0) det.map = nd.map; det.guessed = false; }
+    else if(k.startsWith('col:')){ const det = st.det[st.sheet]; det.map[k.slice(4)] = t.value === '' ? null : +t.value; det.guessed = false; }
+    else if(k === 'rates') st.rates = t.value;
+    else if(k === 'all') st.all = t.checked;
+    else if(k === 'pname'){ st.pname = t.value; return; }
+    try { preview(); } catch(err){ B.innerHTML = `<span class="flag bad">${esc(err.message || String(err))}</span>`; }
+  });
+  d.addEventListener('click', e => {
+    const b = e.target.closest('[data-x]'); if(!b){ if(e.target === d) close(); return; }
+    if(b.dataset.x === 'close') return close();
+    if(b.dataset.x === 'go' && st && st.result && st.result.items.length){
+      const pn = (d.querySelector('[data-imp="pname"]') || {}).value || st.pname;
+      const pr = {id:uid('P'), name:pn, building:pn, client:'', location:'', date:new Date().toISOString().slice(0, 10), contingency:0, vat:true,
+        boqType: st.rates === 'file' ? 'Priced BOQ (imported)' : "Engineer's Estimate (imported)", sections:st.result.secs, created:new Date().toISOString(),
+        notes:`Imported from "${file.name}"${st.all ? ' (all sheets)' : ` (sheet "${st.sheet}")`} on ${new Date().toISOString().slice(0, 10)}. ${st.rates === 'file' ? 'Rates from the file.' : 'Priced from the rate book where a matching analysis was found.'}`};
+      S.projects.unshift(pr); touchProj(pr); close(); go('#/project/' + pr.id + '/boq');
+      toast(`Imported ${st.result.items.length} items in ${st.result.secs.length} sections`);
+      if(typeof logChange === 'function') logChange(`BOQ imported from ${file.name}: ${st.result.items.length} items`);
+    }
+  });
+}
+
 const ACTIONS = {
+  importBoq(){ importDialog(); },
   selfCheck(){ SELF = runSelfCheck(); render(); toast(SELF.pass === SELF.rows.length ? 'All calculation checks passed' : (SELF.rows.length - SELF.pass) + ' check(s) failed — see the table'); },
   adminTab(b){ ADMIN_TAB = b.dataset.id; render(); },
   regAdd(b){ const p = getProj(); const t = b.dataset.t; const list = regW(p, t); const today = new Date().toISOString().slice(0, 10);
