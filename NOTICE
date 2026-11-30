@@ -1,0 +1,18 @@
+ASES Cost Manager
+Copyright (C) 2026 ASES Consulting Architects and Engineers PLC
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU Affero General Public License as published by the Free Software Foundation, either version 3
+of the License, or (at your option) any later version. See LICENSE.
+
+Portions ported from OpenConstructionERP (DDC-CWICR-OE), licensed AGPL-3.0,
+Copyright (c) 2026 Artem Boiko / DataDrivenConstruction
+https://github.com/datadrivenconstruction/OpenConstructionERP
+  - bar bending schedule shape codes and cut-length formulas (BS 8666, IS 2502)
+  - one-dimensional cutting-stock optimiser
+  - default waste-factor library
+
+Third-party libraries loaded at run time from public CDNs: three.js (MIT), ExcelJS (MIT),
+jsPDF and jsPDF-AutoTable (MIT), PDF.js (Apache-2.0), Mammoth (BSD-2-Clause), SheetJS (Apache-2.0).
+
+All projects, companies, contacts and figures in the sample data are invented.
